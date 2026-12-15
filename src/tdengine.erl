@@ -12,6 +12,8 @@
          , insert/4
          ]).
 
+-export([init_pool/1, watch_pool/2]).
+
 %% gen_server.
 -export([ init/1
         , handle_call/3
@@ -51,7 +53,6 @@ init([Opts]) ->
     %% Here we have a connection pool per tdengine worker
     PoolName = {proplists:get_value(pool, Opts, default), self()},
     SSLOpts = proplists:get_value(ssl_opts, Opts, []),
-    hackney_pool:start_pool(PoolName, [{max_connections, 4}]),
     State = #state{url = make_url(Opts),
                    username = proplists:get_value(username, Opts, ""),
                    password = proplists:get_value(password, Opts, ""),
@@ -59,7 +60,26 @@ init([Opts]) ->
                    pool = PoolName,
                    ssl_opts = SSLOpts
                   },
-    {ok, State}.
+    case proc_lib:start(?MODULE, init_pool, [PoolName]) of
+        ok -> {ok, State};
+        {error, Reason} -> {stop, Reason}
+    end.
+
+%% The unlinked owner monitors the client before starting its pool, so it
+%% can finish cleanup even if the client dies during pool startup.
+init_pool({_, Client} = PoolName) ->
+    Ref = monitor(process, Client),
+    ok = hackney_pool:start_pool(PoolName, [{max_connections, 4}]),
+    proc_lib:init_ack(Client, ok),
+    proc_lib:hibernate(?MODULE, watch_pool, [Ref, PoolName]).
+
+watch_pool(Ref, PoolName) ->
+    receive
+        {'DOWN', Ref, process, _Client, _Reason} ->
+            ok = hackney_pool:stop_pool(PoolName);
+        _ ->
+            proc_lib:hibernate(?MODULE, watch_pool, [Ref, PoolName])
+    end.
 
 handle_call({insert, SQL, QueryOpts}, _From, State) ->
     Error = undefined,
